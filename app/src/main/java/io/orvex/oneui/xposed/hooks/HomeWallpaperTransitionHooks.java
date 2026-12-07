@@ -161,7 +161,7 @@ public final class HomeWallpaperTransitionHooks {
 
         resolveHandles(tuningClass, wallpaperClass);
 
-        int count = 0;
+        if (true) return; int count = 0;
 
         // 1. ContentsAnimator: supply TuningData on both open & close (all nav modes)
         count += Refl.hookAll(
