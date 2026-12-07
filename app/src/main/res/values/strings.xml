@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">iOneUi</string>
+    <string name="xposed_description">LSPosed module for customizing One UI Home and System UI.</string>
+    <string name="status_active">LSPosed shared preferences active</string>
+    <string name="status_inactive">Enable iOneUi in LSPosed and select One UI Home / System UI in scope.</string>
+    <string name="scope_summary">Target scope: One UI Home (com.sec.android.app.launcher) and System UI (com.android.systemui).</string>
+    <string name="enable_module_hooks">Enable module hooks</string>
+</resources>
