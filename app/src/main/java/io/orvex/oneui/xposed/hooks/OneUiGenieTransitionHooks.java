@@ -961,7 +961,7 @@ public final class OneUiGenieTransitionHooks {
 
         // Run after AppTransitionHooks.beforeHookedMethod on PlayerImpl.apply
         for (Method method : playerCls.getDeclaredMethods()) {
-            if ("apply".equals(method.getName()) && method.getParameterTypes().length == 1) {
+            if ("apply".equals(method.getName()) && method.getParameterTypes().length <= 1) {
                 XposedBridge.hookMethod(
                         method,
                         new XC_MethodHook(XC_MethodHook.PRIORITY_LOWEST) {
@@ -1037,6 +1037,7 @@ public final class OneUiGenieTransitionHooks {
                     }
                 }));
 
+        count += Refl.hookAll(classLoader, "com.honeyspace.transition.anim.floating.RemoteTargetUpdaterKt", "setUpdate", SafeHook.before("RemoteTargetUpdaterKt.setUpdate.genie", param -> { Frame current = CURRENT_FRAME.get(); Object updateInfo = (param.args != null && param.args.length >= 2) ? param.args[1] : null; if (updateInfo != null && current != null) { current.primaryUpdateInfo = updateInfo; if (current.using3DContainerRender) { Refl.set(updateInfo, "alpha", 0.0f); if (!current.session.leashHidden || !current.session.leashOwnerRecorded) { current.session.leashHidden = true; current.session.leashOwnerRecorded = recordLeashHiddenOwner(current.player, current.opening, true); } } else if (current.session.leashHidden || current.session.leashOwnerRecorded) { current.session.leashHidden = false; current.session.leashOwnerRecorded = false; recordLeashHiddenOwner(current.player, current.opening, false); } } }));
         count += Refl.hookAll(playerCls, "applyContainer",
                 SafeHook.after("PlayerImpl.applyContainer.parallel", param -> {
                     onAfterApplyContainer(param.thisObject);
