@@ -2182,9 +2182,7 @@ public final class OneUiGenieTransitionHooks {
             return true;
         }
         Object stack = Refl.get(player, "playerStack");
-        if (stack == null) {
-            return true;
-        }
+        if (stack == null) { Object outer = Refl.get(player, "this$0"); Object cur = (outer != null) ? Refl.get(outer, "currentPlayer") : null; return cur == null || cur == player; }
         Object current = Refl.call(stack, "getCurrent");
         return current == null || current == player;
     }

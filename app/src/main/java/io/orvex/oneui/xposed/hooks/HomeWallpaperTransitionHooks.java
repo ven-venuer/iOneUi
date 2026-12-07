@@ -186,6 +186,7 @@ public final class HomeWallpaperTransitionHooks {
                     }
                 }));
 
+        count += Refl.hookAll(contentsClass, "cancelAndGetLastValue", SafeHook.after("ContentsAnimator.cancelAndGetLastValue", param -> { if (ModulePrefs.isModuleEnabled()) { param.setResult(0.0f); } }));
         // 2. ContentsAnimator.create: synchronize duration & spring interpolator on returned ValueAnimator
         count += Refl.hookAll(
                 contentsClass,
