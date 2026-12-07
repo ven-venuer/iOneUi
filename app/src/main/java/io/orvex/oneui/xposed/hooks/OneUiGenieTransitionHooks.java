@@ -973,7 +973,7 @@ public final class OneUiGenieTransitionHooks {
                                         && param.args.length > 0
                                         && param.args[0] instanceof Float f)
                                         ? f.floatValue()
-                                        : -1.0f;
+                                        : 0.5f;
                                 try {
                                     onBeforePlayerApply(param.thisObject, rawProgress);
                                 } catch (Throwable t) {
