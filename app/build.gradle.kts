@@ -31,6 +31,15 @@ android {
     }
         
     signingConfigs {
+        val persistentDebugKeystore = rootProject.file("../debug.keystore")
+        if (persistentDebugKeystore.exists()) {
+            getByName("debug") {
+                storeFile = persistentDebugKeystore
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
         if (hasValidSigningProps) {
             create("release") {
                 storeFile = rootProject.file(keystoreProps["storeFile"] as String)
@@ -59,6 +68,9 @@ android {
     }
 
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("debug")
+        }
         release {
             if (hasValidSigningProps) {
                 signingConfig = signingConfigs.getByName("release")

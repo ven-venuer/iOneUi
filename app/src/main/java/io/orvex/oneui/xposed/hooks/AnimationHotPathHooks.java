@@ -87,19 +87,19 @@ public final class AnimationHotPathHooks {
     }
 
     public static void install(ClassLoader classLoader) {
-        Class<?> blurClass = Refl.findClass(BLUR_ANIMATOR_CLASS, classLoader);
+        Class<?> blurClass = Refl.findClassQuiet(BLUR_ANIMATOR_CLASS, classLoader);
         Class<?> floatingClass = Refl.findClass(FLOATING_ANIMATOR_CLASS, classLoader);
 
         int count = 0;
-        count += Refl.hookAll(
+        count += Refl.hookAllQuiet(
                 blurClass, "start", SafeHook.before("BlurAnimator.start", AnimationHotPathHooks::beforeBlurStart));
-        count += Refl.hookAll(
+        count += Refl.hookAllQuiet(
                 blurClass, "start", SafeHook.after("BlurAnimator.start.end", AnimationHotPathHooks::afterBlurStart));
-        count += Refl.hookAll(
+        count += Refl.hookAllQuiet(
                 blurClass,
                 "findVisibleChildViews",
                 SafeHook.before("BlurAnimator.findVisible", AnimationHotPathHooks::beforeFindVisible));
-        count += Refl.hookAll(
+        count += Refl.hookAllQuiet(
                 blurClass,
                 "findVisibleChildViews",
                 SafeHook.after("BlurAnimator.findVisible.end", AnimationHotPathHooks::afterFindVisible));
@@ -197,7 +197,7 @@ public final class AnimationHotPathHooks {
         if (created == null) {
             return;
         }
-        Object stack = Refl.get(param.thisObject, "playerStack");
+        Object stack = Refl.getQuiet(param.thisObject, "playerStack");
         if (stack == null) {
             return;
         }

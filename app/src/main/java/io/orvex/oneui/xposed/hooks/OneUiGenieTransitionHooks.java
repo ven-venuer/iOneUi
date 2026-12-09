@@ -38,6 +38,7 @@ import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.Looper;
 import android.os.Process;
 import android.view.SurfaceControl;
 import android.view.View;
@@ -97,6 +98,9 @@ public final class OneUiGenieTransitionHooks {
             "com.honeyspace.transition.anim.RectFSpringAnim";
     private static final String BLUR_ANIMATOR_CLASS =
             "com.honeyspace.transition.anim.BlurAnimator";
+    private static final String CAPTURED_BLUR_MANAGER_CLASS = "u1.q";
+    private static final String CAPTURED_BLUR_VIEW_CLASS =
+            "com.honeyspace.core.background.presentation.CapturedBlurView";
     private static final String APP_LAUNCH_DELEGATE_CLASS =
             "com.honeyspace.transition.delegate.AppLaunchAnimationDelegate";
     private static final String APP_CLOSE_DELEGATE_CLASS =
@@ -105,6 +109,12 @@ public final class OneUiGenieTransitionHooks {
             "com.honeyspace.transition.ShellTransitionManager";
     private static final String BASE_REMOTE_ACTION_HANDLER_CLASS =
             "com.honeyspace.transition.engine.remote.actionhandlers.BaseRemoteActionHandler";
+    private static final String OPEN_FULL_FOLDER_CLASS =
+            "com.honeyspace.ui.honeypots.folder.presentation.OpenFullFolderContainer";
+    private static final String OPEN_POPUP_FOLDER_CLASS =
+            "com.honeyspace.ui.honeypots.folder.presentation.OpenPopupFolderContainer";
+    private static final String OPEN_FOLDER_BLUR_BG_CLASS =
+            "com.honeyspace.ui.honeypots.folder.presentation.OpenFolderBlurBackground";
 
     private static final long POSE_NS = 3_000_000_000L;
     private static final long BACKDROP_VALID_NS = 70_000_000L;
@@ -162,6 +172,28 @@ public final class OneUiGenieTransitionHooks {
             Collections.synchronizedMap(new WeakHashMap<>());
     private static final Map<Object, Boolean> HIDDEN_UPDATE_INFOS =
             Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Map<View, Boolean> OPEN_FOLDER_INSTANCES =
+            Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Map<View, Boolean> CLOSING_CONTAINERS =
+            Collections.synchronizedMap(new WeakHashMap<>());
+    private static boolean loggedFolderGhostSuppression;
+    private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
+    private static final Runnable CLEAR_BLUR_WATCHDOG =
+            OneUiGenieTransitionHooks::clearOneUi7BackdropBlur;
+    private static volatile boolean lastTransitionWasOpening;
+    private static boolean nativeBlurAnimatorPresent;
+    private static Class<?> capturedBlurViewClass;
+    private static WeakReference<View> capturedBlurViewRef;
+    private static WeakReference<Object> capturedBlurVmRef;
+    private static Method capturedBlurSetAlphaMethod;
+    private static int capturedBlurCtxHash;
+    private static boolean weOwnCapturedBlur;
+    private static float lastCapturedBlurAlpha = -1.0f;
+    private static final Runnable FOCUS_CLEAR_WATCHDOG = () -> {
+        if (weOwnCapturedBlur && lastTransitionWasOpening) {
+            clearOneUi7BackdropBlur();
+        }
+    };
 
     private static final ThreadLocal<Frame> CURRENT_FRAME = new ThreadLocal<>();
     private static final ThreadLocal<Boolean> IN_ELIGIBLE_SPRING_PLAY = new ThreadLocal<>();
@@ -327,6 +359,7 @@ public final class OneUiGenieTransitionHooks {
         boolean lastOpening;
         boolean leashHidden;
         boolean leashOwnerRecorded;
+        boolean suppressFolderGhost;
         boolean using3DActive;
         long lastCaptureAttemptNs;
 
@@ -741,6 +774,17 @@ public final class OneUiGenieTransitionHooks {
         }
         int count = 0;
 
+        String[] openFolderClasses = {
+                OPEN_FULL_FOLDER_CLASS, OPEN_POPUP_FOLDER_CLASS, OPEN_FOLDER_BLUR_BG_CLASS };
+        for (String clsName : openFolderClasses) {
+            count += Refl.hookConstructors(classLoader, clsName,
+                    SafeHook.after("OpenFolder.ctor", param -> {
+                        if (param.thisObject instanceof View v) {
+                            OPEN_FOLDER_INSTANCES.put(v, Boolean.TRUE);
+                        }
+                    }));
+        }
+
         count += Refl.hookAll(playerCls, "setup",
                 SafeHook.before("PlayerImpl.setup.genie", param -> {
                     Object player = param.thisObject;
@@ -755,6 +799,7 @@ public final class OneUiGenieTransitionHooks {
                     if (recentsTarget) {
                         PlayerGenieSession session = getOrCreateSession(player);
                         session.isTaskLaunch = true;
+                        session.suppressFolderGhost = false;
                         session.caughtActiveTransition = false;
                         session.lastDeformation = null;
                         session.lastCaughtMoveNs = 0L;
@@ -763,6 +808,7 @@ public final class OneUiGenieTransitionHooks {
                         PlayerGenieSession existing = SESSIONS.get(player);
                         if (existing != null) {
                             existing.isTaskLaunch = false;
+                            existing.suppressFolderGhost = false;
                             existing.caughtActiveTransition = false;
                             existing.lastDeformation = null;
                             existing.lastCaughtMoveNs = 0L;
@@ -870,7 +916,7 @@ public final class OneUiGenieTransitionHooks {
         count += Refl.hookAll(playerCls, "moving",
                 SafeHook.after("PlayerImpl.moving.genie.end", param -> IN_MOVING.remove()));
 
-        count += Refl.hookAll(playerCls, "desktopMoving",
+        count += Refl.hookAllQuiet(playerCls, "desktopMoving",
                 SafeHook.before("PlayerImpl.desktopMoving.genie", param -> {
                     IN_MOVING.set(Boolean.TRUE);
                     Object player = param.thisObject;
@@ -882,7 +928,7 @@ public final class OneUiGenieTransitionHooks {
                     }
                 }));
 
-        count += Refl.hookAll(playerCls, "desktopMoving",
+        count += Refl.hookAllQuiet(playerCls, "desktopMoving",
                 SafeHook.after("PlayerImpl.desktopMoving.genie.end", param -> IN_MOVING.remove()));
 
         count += Refl.hookAll(playerCls, "setContainerView",
@@ -894,6 +940,7 @@ public final class OneUiGenieTransitionHooks {
                                 ? asView(param.args[0])
                                 : null;
                         if (oldView != null && oldView != newView) {
+                            CLOSING_CONTAINERS.remove(oldView);
                             clearContainerPose(oldView);
                         }
                         if (newView != null && newView != oldView) {
@@ -902,7 +949,53 @@ public final class OneUiGenieTransitionHooks {
                     }
                 }));
 
-        count += Refl.hookAll(playerCls, "swapAppTargets",
+        count += Refl.hookAll(playerCls, "setContainerView",
+                SafeHook.after("PlayerImpl.setContainerView.blurPreApply", param -> {
+                    if (nativeBlurAnimatorPresent
+                            || param.thisObject == null
+                            || !ModulePrefs.isModuleEnabled()) {
+                        return;
+                    }
+                    Object input = Refl.call(param.thisObject, "getInput");
+                    if (input != null
+                            && !getBool(input, "isForward", true)
+                            && !getBool(input, "isWidget", false)) {
+                        Ba31kConfig ba31k = loadBa31kConfig();
+                        GenieConfig genie = loadGenieConfig();
+                        boolean enabled = (ba31k != null && ba31k.backdrop)
+                                || (ba31k == null && genie.enabled && ModulePrefs.getBoolean(
+                                        ModulePrefs.KEY_BA31K_APP_BLUR,
+                                        ModulePrefs.DEF_BA31K_APP_BLUR));
+                        if (enabled) {
+                            preApplyCloseBlur(param.thisObject);
+                        }
+                    }
+                }));
+
+        count += Refl.hookAllQuiet(playerCls, "play",
+                SafeHook.before("PlayerImpl.play.blurPreApply", param -> {
+                    if (nativeBlurAnimatorPresent
+                            || param.thisObject == null
+                            || !ModulePrefs.isModuleEnabled()) {
+                        return;
+                    }
+                    Object input = Refl.call(param.thisObject, "getInput");
+                    if (input != null
+                            && !getBool(input, "isForward", true)
+                            && !getBool(input, "isWidget", false)) {
+                        Ba31kConfig ba31k = loadBa31kConfig();
+                        GenieConfig genie = loadGenieConfig();
+                        boolean enabled = (ba31k != null && ba31k.backdrop)
+                                || (ba31k == null && genie.enabled && ModulePrefs.getBoolean(
+                                        ModulePrefs.KEY_BA31K_APP_BLUR,
+                                        ModulePrefs.DEF_BA31K_APP_BLUR));
+                        if (enabled) {
+                            preApplyCloseBlur(param.thisObject);
+                        }
+                    }
+                }));
+
+        count += Refl.hookAllQuiet(playerCls, "swapAppTargets",
                 SafeHook.after("PlayerImpl.swapAppTargets.genie", param -> {
                     Object player = param.thisObject;
                     if (player != null) {
@@ -939,12 +1032,20 @@ public final class OneUiGenieTransitionHooks {
                 SafeHook.before("PlayerImpl.reset.genie", param -> {
                     Object player = param.thisObject;
                     if (player != null) {
+                        if (isTopPlayerOnStack(player) && !lastTransitionWasOpening) {
+                            clearOneUi7BackdropBlur();
+                        }
+                        View cv = asView(Refl.call(player, "getContainerView"));
+                        if (cv != null) {
+                            CLOSING_CONTAINERS.remove(cv);
+                        }
                         clearPlayerContainerPose(player);
                         PlayerGenieSession session = SESSIONS.remove(player);
                         if (session != null) {
                             session.captureGen++;
                             session.using3DActive = false;
                             session.remoteFinishedWhileClosing = false;
+                            session.suppressFolderGhost = false;
                             if (session.leashHidden) {
                                 session.leashHidden = false;
                                 session.leashOwnerRecorded = false;
@@ -969,11 +1070,17 @@ public final class OneUiGenieTransitionHooks {
                             protected void beforeHookedMethod(MethodHookParam param) {
                                 param.setObjectExtra("cpiGeniePrevious", CURRENT_FRAME.get());
                                 CURRENT_FRAME.remove();
-                                float rawProgress = (param.args != null
+                                float rawProgress;
+                                if (param.args != null
                                         && param.args.length > 0
-                                        && param.args[0] instanceof Float f)
-                                        ? f.floatValue()
-                                        : 0.5f;
+                                        && param.args[0] instanceof Float f) {
+                                    rawProgress = f.floatValue();
+                                } else {
+                                    Object out = Refl.getQuiet(param.thisObject, "outputData");
+                                    rawProgress = (out != null)
+                                            ? getFloat(out, "getProgress", 0.0f)
+                                            : 0.0f;
+                                }
                                 try {
                                     onBeforePlayerApply(param.thisObject, rawProgress);
                                 } catch (Throwable t) {
@@ -995,7 +1102,7 @@ public final class OneUiGenieTransitionHooks {
             }
         }
 
-        count += Refl.hookAll(playerCls, "makeUpdateInfo",
+        count += Refl.hookAllQuiet(playerCls, "makeUpdateInfo",
                 SafeHook.after("PlayerImpl.makeUpdateInfo.genie", param -> {
                     Frame current = CURRENT_FRAME.get();
                     Object updateInfo = param.getResult();
@@ -1038,7 +1145,42 @@ public final class OneUiGenieTransitionHooks {
                 }));
 
         count += Refl.hookAll(classLoader, "com.honeyspace.transition.anim.floating.RemoteTargetUpdaterKt", "setUpdate", SafeHook.before("RemoteTargetUpdaterKt.setUpdate.genie", param -> { Object wc = (param.args != null && param.args.length > 0 && param.args[0] != null) ? Refl.get(param.args[0], "windowConfiguration") : null; if (wc != null && Integer.valueOf(2).equals(Refl.call(wc, "getActivityType"))) return; Frame current = CURRENT_FRAME.get(); Object updateInfo = (param.args != null && param.args.length >= 2) ? param.args[1] : null; if (updateInfo != null && current != null && param.args[0] != null && Integer.valueOf(current.opening ? 0 : 1).equals(Refl.get(param.args[0], "mode"))) { current.primaryUpdateInfo = updateInfo; if (current.using3DContainerRender) { Refl.set(updateInfo, "alpha", 0.0f); if (!current.session.leashHidden || !current.session.leashOwnerRecorded) { current.session.leashHidden = true; current.session.leashOwnerRecorded = recordLeashHiddenOwner(current.player, current.opening, true); } } else if (current.session.leashHidden || current.session.leashOwnerRecorded) { current.session.leashHidden = false; current.session.leashOwnerRecorded = false; recordLeashHiddenOwner(current.player, current.opening, false); } } }));
-        count += Refl.hookAll(classLoader, "com.honeyspace.transition.anim.floating.ValueAnimPlayer", "play", SafeHook.after("ValueAnimPlayer.play.speed", param -> { if (!ModulePrefs.isModuleEnabled()) return; Object calc = Refl.get(param.thisObject, "calculator"); Object inp = (calc != null) ? Refl.call(calc, "getInput") : null; if (inp == null) return; Object setObj = Refl.call(inp, "getAnimatorSet"); if (!(setObj instanceof android.animation.AnimatorSet set)) return; GenieConfig g = loadGenieConfig(); boolean open = getBool(inp, "isForward", true); double spd = open ? (0.240 / g.openResponse) : (0.336 / g.closeResponse); if (g.enabled && Double.isFinite(spd) && spd > 0.05 && Math.abs(spd - 1.0) > 0.01) { long rootD = set.getDuration(); if (rootD > 0) set.setDuration(Math.max(40L, Math.round(rootD / spd))); java.util.ArrayDeque<android.animation.Animator> q = new java.util.ArrayDeque<>(); q.addAll(set.getChildAnimations()); while (!q.isEmpty()) { android.animation.Animator a = q.poll(); long d = a.getDuration(); if (d > 0) a.setDuration(Math.max(40L, Math.round(d / spd))); long sd = a.getStartDelay(); if (sd > 0) a.setStartDelay(Math.round(sd / spd)); if (a instanceof android.animation.AnimatorSet sub) q.addAll(sub.getChildAnimations()); } XLog.i("ValueAnimPlayer speed: open="+open+" spd="+spd+" rootD="+rootD+" kids="+set.getChildAnimations().size()); } }));
+        count += Refl.hookAll(classLoader, "com.honeyspace.transition.anim.floating.ValueAnimPlayer", "play", SafeHook.after("ValueAnimPlayer.play.speed", param -> {
+            if (!ModulePrefs.isModuleEnabled()) return;
+            Object calc = Refl.get(param.thisObject, "calculator");
+            if (calc != null && Refl.getQuiet(calc, "positionInterpolator") instanceof CpiSpringInterpolator) return;
+            Object inp = (calc != null) ? Refl.call(calc, "getInput") : null;
+            if (inp == null) return;
+            Object setObj = Refl.call(inp, "getAnimatorSet");
+            if (!(setObj instanceof android.animation.AnimatorSet set)) return;
+            boolean open = getBool(inp, "isForward", true);
+            Ba31kConfig ba31k = loadBa31kConfig();
+            GenieConfig g = loadGenieConfig();
+            double spd = 1.0;
+            boolean active = false;
+            if (ba31k != null && (open ? ba31k.opening : ba31k.closing)) {
+                spd = ba31k.speed(open) * Math.sqrt(ba31k.stiffness);
+                active = true;
+            } else if (g.enabled && (open ? g.opening : g.closing)) {
+                spd = open ? (0.240 / g.openResponse) : (0.336 / g.closeResponse);
+                active = true;
+            }
+            if (active && Double.isFinite(spd) && spd > 0.05 && Math.abs(spd - 1.0) > 0.01) {
+                long rootD = set.getDuration();
+                if (rootD > 0) set.setDuration(Math.max(40L, Math.round(rootD / spd)));
+                java.util.ArrayDeque<android.animation.Animator> q = new java.util.ArrayDeque<>();
+                q.addAll(set.getChildAnimations());
+                while (!q.isEmpty()) {
+                    android.animation.Animator a = q.poll();
+                    long d = a.getDuration();
+                    if (d > 0) a.setDuration(Math.max(40L, Math.round(d / spd)));
+                    long sd = a.getStartDelay();
+                    if (sd > 0) a.setStartDelay(Math.round(sd / spd));
+                    if (a instanceof android.animation.AnimatorSet sub) q.addAll(sub.getChildAnimations());
+                }
+                XLog.i("ValueAnimPlayer speed: open=" + open + " spd=" + spd + " rootD=" + rootD + " kids=" + set.getChildAnimations().size());
+            }
+        }));
         count += Refl.hookAll(playerCls, "applyContainer",
                 SafeHook.after("PlayerImpl.applyContainer.parallel", param -> {
                     onAfterApplyContainer(param.thisObject);
@@ -1056,16 +1198,30 @@ public final class OneUiGenieTransitionHooks {
         int count = 0;
 
         Class<?> launchDelegateCls = Refl.findClass(APP_LAUNCH_DELEGATE_CLASS, classLoader);
-        count += Refl.hookAll(launchDelegateCls, "earlyFinishRemoteTransitionOnly",
+        int launchEarly = Refl.hookAllQuiet(launchDelegateCls, "earlyFinishRemoteTransitionOnly",
                 SafeHook.before("AppLaunchDelegate.earlyFinish.parallel", param -> {
                     prepareDelegateForEarlyRemoteFinish(param.thisObject);
                 }));
+        if (launchEarly == 0) {
+            launchEarly = Refl.hookAll(launchDelegateCls, "finishRemoteAnimation",
+                    SafeHook.before("AppLaunchDelegate.finishRemoteAnimation.parallel", param -> {
+                        prepareDelegateForEarlyRemoteFinish(param.thisObject);
+                    }));
+        }
+        count += launchEarly;
 
         Class<?> closeDelegateCls = Refl.findClass(APP_CLOSE_DELEGATE_CLASS, classLoader);
-        count += Refl.hookAll(closeDelegateCls, "earlyFinishRemoteTransitionOnly",
+        int closeEarly = Refl.hookAllQuiet(closeDelegateCls, "earlyFinishRemoteTransitionOnly",
                 SafeHook.before("AppCloseDelegate.earlyFinish.parallel", param -> {
                     prepareDelegateForEarlyRemoteFinish(param.thisObject);
                 }));
+        if (closeEarly == 0) {
+            closeEarly = Refl.hookAll(closeDelegateCls, "finishRemoteAnimation",
+                    SafeHook.before("AppCloseDelegate.finishRemoteAnimation.parallel", param -> {
+                        prepareDelegateForEarlyRemoteFinish(param.thisObject);
+                    }));
+        }
+        count += closeEarly;
 
         Class<?> managerCls = Refl.findClass(SHELL_TRANSITION_MANAGER_CLASS, classLoader);
         if (managerCls != null) {
@@ -1122,8 +1278,8 @@ public final class OneUiGenieTransitionHooks {
                     }));
         }
 
-        Class<?> remoteHandlerCls = Refl.findClass(BASE_REMOTE_ACTION_HANDLER_CLASS, classLoader);
-        count += Refl.hookAll(remoteHandlerCls, "handleAppClickedEvent",
+        Class<?> remoteHandlerCls = Refl.findClassQuiet(BASE_REMOTE_ACTION_HANDLER_CLASS, classLoader);
+        count += Refl.hookAllQuiet(remoteHandlerCls, "handleAppClickedEvent",
                 SafeHook.before("BaseRemoteActionHandler.click.parallel", param -> {
                     Object handler = param.thisObject;
                     if (handler == null || param.args == null || param.args.length == 0) {
@@ -1214,6 +1370,22 @@ public final class OneUiGenieTransitionHooks {
                                 View view = (View) self;
                                 if (DRAWING_VIEW.get() == view) {
                                     return;
+                                }
+                                if (Boolean.TRUE.equals(CLOSING_CONTAINERS.get(view))
+                                        && isAnyOpenFolderVisible()) {
+                                    DrawPose closingPose = VIEW_POSES.get(view);
+                                    if (closingPose == null
+                                            || (closingPose.windowAlpha <= 0.02f
+                                                    && closingPose.placeholderAlpha <= 0.02f)) {
+                                        if (!loggedFolderGhostSuppression) {
+                                            loggedFolderGhostSuppression = true;
+                                            XLog.i("suppressed closing ghost icon over open folder");
+                                        }
+                                        param.setResult(null);
+                                        return;
+                                    }
+                                    closingPose.fgAlpha = 0.0f;
+                                    closingPose.bgAlpha = 0.0f;
                                 }
                                 DrawPose pose = VIEW_POSES.get(view);
                                 if (pose == null) {
@@ -1490,7 +1662,7 @@ public final class OneUiGenieTransitionHooks {
         }
         Object input = Refl.call(calc, "getInput");
         boolean opening = (input == null) || getBool(input, "isForward", true);
-        boolean isRecents = (input != null) && getBool(input, "isRecents", false);
+        boolean isRecents = (input != null) && getBoolQuiet(input, "isRecents", false);
         if (isRecents) {
             return;
         }
@@ -1504,16 +1676,17 @@ public final class OneUiGenieTransitionHooks {
                 return;
             }
             speed = ba31k.speed(opening);
-            double response = (opening ? 0.240 : 0.336)
+            double response = (opening ? 0.340 : 0.360)
                     / Math.sqrt(ba31k.stiffness)
                     / speed;
-            springInterp = CpiSpringInterpolator.forBa31k(
-                    response, ba31k.damping, ba31k.initialVelocity);
+            springInterp = CpiSpringInterpolator.forCpiGenie(response);
         } else if (genie.enabled) {
             if (!(opening ? genie.opening : genie.closing)) {
                 return;
             }
-            double response = opening ? genie.openResponse : genie.closeResponse;
+            double response = opening
+                    ? (genie.openResponse * (0.340 / 0.240))
+                    : (genie.closeResponse * (0.360 / 0.336));
             speed = opening
                     ? (0.240 / genie.openResponse)
                     : (0.336 / genie.closeResponse);
@@ -1523,18 +1696,25 @@ public final class OneUiGenieTransitionHooks {
         }
 
         long springDurationMs = springInterp.getDurationMs();
-        Refl.call(calc, "setPositionDuration", springDurationMs);
-        Refl.call(calc, "setPositionInterpolator", springInterp);
+        if (!Refl.set(calc, "positionDuration", springDurationMs)) {
+            Refl.call(calc, "setPositionDuration", springDurationMs);
+        }
+        if (!Refl.set(calc, "positionInterpolator", springInterp)) {
+            Refl.call(calc, "setPositionInterpolator", springInterp);
+        }
 
         if (Double.isFinite(speed) && speed > 0.0 && Math.abs(speed - 1.0) > 1e-3) {
-            Object alphaDurObj = Refl.call(calc, "getWindowAlphaDuration");
+            Object alphaDurObj = Refl.get(calc, "windowAlphaDuration");
+            if (alphaDurObj == null) {
+                alphaDurObj = Refl.call(calc, "getWindowAlphaDuration");
+            }
             if (alphaDurObj instanceof Number alphaNum) {
                 long alphaDur = alphaNum.longValue();
                 if (alphaDur > 0L) {
-                    Refl.call(
-                            calc,
-                            "setWindowAlphaDuration",
-                            Math.max(45L, Math.round(alphaDur / speed)));
+                    long scaledAlphaDur = Math.max(45L, Math.round(alphaDur / speed));
+                    if (!Refl.set(calc, "windowAlphaDuration", scaledAlphaDur)) {
+                        Refl.call(calc, "setWindowAlphaDuration", scaledAlphaDur);
+                    }
                 }
             }
         }
@@ -1591,37 +1771,68 @@ public final class OneUiGenieTransitionHooks {
     }
 
     private static int installBackdropHook(ClassLoader classLoader) {
-        Class<?> blurCls = Refl.findClass(BLUR_ANIMATOR_CLASS, classLoader);
-        if (blurCls == null) {
-            return 0;
+        capturedBlurViewClass = Refl.findClassQuiet(CAPTURED_BLUR_VIEW_CLASS, classLoader);
+        Class<?> blurCls = Refl.findClassQuiet(BLUR_ANIMATOR_CLASS, classLoader);
+        int blurHooks = 0;
+        if (blurCls != null) {
+            blurHooks = Refl.hookAllQuiet(blurCls, "optimizeBlurRadius",
+                    SafeHook.after("BlurAnimator.optimizeBlurRadius.ba31k", param -> {
+                        BackdropFrame current = backdropFrame;
+                        if (current == null || !ModulePrefs.isModuleEnabled()) {
+                            return;
+                        }
+                        long age = System.nanoTime() - current.time;
+                        if (age < 0L || age > BACKDROP_VALID_NS) {
+                            return;
+                        }
+                        Ba31kConfig ba31k = loadBa31kConfig();
+                        if (ba31k == null || !ba31k.backdrop) {
+                            return;
+                        }
+                        Object res = param.getResult();
+                        if (!(res instanceof Integer nativeRadius) || nativeRadius <= 0) {
+                            return;
+                        }
+                        int maxRadius = (param.args != null
+                                && param.args.length > 1
+                                && param.args[1] instanceof Integer maxR
+                                && maxR > 0)
+                                ? maxR
+                                : nativeRadius;
+                        int shaped = (int) (Math.min(nativeRadius, maxRadius) * current.amount);
+                        param.setResult(Integer.valueOf(Math.max(0, shaped)));
+                    }));
         }
-        return Refl.hookAll(blurCls, "optimizeBlurRadius",
-                SafeHook.after("BlurAnimator.optimizeBlurRadius.ba31k", param -> {
-                    BackdropFrame current = backdropFrame;
-                    if (current == null || !ModulePrefs.isModuleEnabled()) {
-                        return;
-                    }
-                    long age = System.nanoTime() - current.time;
-                    if (age < 0L || age > BACKDROP_VALID_NS) {
-                        return;
-                    }
-                    Ba31kConfig ba31k = loadBa31kConfig();
-                    if (ba31k == null || !ba31k.backdrop) {
-                        return;
-                    }
-                    Object res = param.getResult();
-                    if (!(res instanceof Integer nativeRadius) || nativeRadius <= 0) {
-                        return;
-                    }
-                    int maxRadius = (param.args != null
-                            && param.args.length > 1
-                            && param.args[1] instanceof Integer maxR
-                            && maxR > 0)
-                            ? maxR
-                            : nativeRadius;
-                    int shaped = (int) (Math.min(nativeRadius, maxRadius) * current.amount);
-                    param.setResult(Integer.valueOf(Math.max(0, shaped)));
-                }));
+        nativeBlurAnimatorPresent = blurHooks > 0;
+        if (!nativeBlurAnimatorPresent) {
+            Class<?> capturedMgrCls = Refl.findClassQuiet(CAPTURED_BLUR_MANAGER_CLASS, classLoader);
+            if (capturedMgrCls != null) {
+                blurHooks += Refl.hookAllQuiet(capturedMgrCls, "d",
+                        SafeHook.after("CapturedBlurManager.d", param -> {
+                            if (param.thisObject != null
+                                    && param.args != null
+                                    && param.args.length > 0
+                                    && param.args[0] != null) {
+                                Object vm = Refl.getQuiet(param.thisObject, "e");
+                                if (vm != null) {
+                                    bindCapturedBlurVm(vm, param.args[0].hashCode());
+                                }
+                            }
+                        }));
+            }
+            blurHooks += Refl.hookAllQuiet(android.app.Activity.class, "onWindowFocusChanged",
+                    SafeHook.after("Activity.onWindowFocusChanged.blurSafety", param -> {
+                        if (param.args != null
+                                && param.args.length > 0
+                                && Boolean.TRUE.equals(param.args[0])
+                                && weOwnCapturedBlur
+                                && lastTransitionWasOpening) {
+                            MAIN_HANDLER.removeCallbacks(FOCUS_CLEAR_WATCHDOG);
+                            MAIN_HANDLER.postDelayed(FOCUS_CLEAR_WATCHDOG, 250L);
+                        }
+                    }));
+        }
+        return blurHooks;
     }
 
     private static void onBeforePlayerApply(Object player, float rawProgress) {
@@ -1668,7 +1879,7 @@ public final class OneUiGenieTransitionHooks {
         boolean opening = (input != null)
                 ? getBool(input, "isForward", true)
                 : Boolean.TRUE.equals(Refl.get(player, "isForward"));
-        boolean isRecents = ((input != null) && getBool(input, "isRecents", false))
+        boolean isRecents = ((input != null) && getBoolQuiet(input, "isRecents", false))
                 || isRecentsTargetPlayer(player);
         if (isRecents) {
             clearPlayerPoseAndState(player);
@@ -1778,8 +1989,15 @@ public final class OneUiGenieTransitionHooks {
         boolean swipe = !opening && (session.swipe || springActive);
         long time = System.nanoTime();
 
-        if (allowed && ba31k != null && ba31k.backdrop && isTopPlayerOnStack(player)) {
-            backdropFrame = new BackdropFrame(Ba31kGenieMotion.backdrop(progress, opening), time);
+        boolean backdropEnabled = allowed && !isWidget && isTopPlayerOnStack(player)
+                && ((ba31k != null && ba31k.backdrop)
+                        || (ba31k == null && genie.enabled && ModulePrefs.getBoolean(
+                                ModulePrefs.KEY_BA31K_APP_BLUR,
+                                ModulePrefs.DEF_BA31K_APP_BLUR)));
+        double backdropAmount = 0.0;
+        if (backdropEnabled) {
+            backdropAmount = Ba31kGenieMotion.backdrop(progress, opening);
+            backdropFrame = new BackdropFrame(backdropAmount, time);
         }
 
         // 3. Droplet Corner Radius — let MovingCalculator's diffReducer own radius while caught-dragging
@@ -1789,6 +2007,11 @@ public final class OneUiGenieTransitionHooks {
                 droplet = Ba31kGenieMotion.droplet(progress, opening, ba31k.droplet);
             } else if (genie.droplet && !isWidget) {
                 droplet = computeGenieDroplet(session, progress, opening, time, genie);
+            }
+            if (opening && progress > 0.72f) {
+                float u = clamp((progress - 0.72f) / 0.22f, 0.0f, 1.0f);
+                float cornerTaper = 1.0f - (u * u * (3.0f - 2.0f * u));
+                droplet *= cornerTaper;
             }
         }
 
@@ -1885,6 +2108,18 @@ public final class OneUiGenieTransitionHooks {
         AppWindowDeformation deformation = (pose != null) ? pose : visible;
         boolean handoffToLiveLeash = opening && !movingCaught3D && progress >= 0.985f;
         boolean settledAtIcon = !opening && progress <= 0.005f && nativeAlpha <= 0.01f;
+        if (!nativeBlurAnimatorPresent) {
+            if (!backdropEnabled) {
+                clearOneUi7BackdropBlur();
+            } else if (!opening && settledAtIcon) {
+                lastTransitionWasOpening = false;
+                clearOneUi7BackdropBlur();
+            } else {
+                float p = clamp(progress, 0.0f, 1.0f);
+                double monoBlur = p * p * (3.0f - 2.0f * p);
+                updateOneUi7BackdropBlur(player, monoBlur, opening);
+            }
+        }
         if (handoffToLiveLeash) {
             // Seamlessly hand back to the live interactive SurfaceControl leash on the final
             // frames of app launch when 3D deformation has settled back to full-screen identity.
@@ -1906,6 +2141,12 @@ public final class OneUiGenieTransitionHooks {
         if (allowed && ba31k != null && deformation != null && minimized > 0.20) {
             fgAlpha = GenieIconProjection.SharedProjection.computeIconAlpha(
                     1.0 - minimized, nativeAlpha, fgAlpha);
+        }
+        boolean suppressFolderGhost = !opening && isAnyOpenFolderVisible();
+        session.suppressFolderGhost = suppressFolderGhost;
+        if (suppressFolderGhost) {
+            fgAlpha = 0.0f;
+            bgAlpha = 0.0f;
         }
 
         Rect safeCrop = session.reusableCrop;
@@ -1930,6 +2171,13 @@ public final class OneUiGenieTransitionHooks {
         View containerView = (!isWidget && !isMultiTargets)
                 ? asView(Refl.call(player, "getContainerView"))
                 : null;
+        if (containerView != null) {
+            if (!opening) {
+                CLOSING_CONTAINERS.put(containerView, Boolean.TRUE);
+            } else {
+                CLOSING_CONTAINERS.remove(containerView);
+            }
+        }
 
         if (deformation != null
                 && containerView != null
@@ -2117,22 +2365,28 @@ public final class OneUiGenieTransitionHooks {
         }
 
         // Update staged DrawPose if containerView's post-bgResize dimensions, alpha, or radius changed.
+        PlayerGenieSession session = SESSIONS.get(player);
+        boolean suppressGhost = (session != null && session.suppressFolderGhost);
         DrawPose pose = current.stagedPose;
         View bgView = pose.bgView;
         if (bgView != null) {
             if (bgView.getTag() instanceof Float tagRadius) {
                 pose.cornerRadius = tagRadius.floatValue();
             }
-            pose.bgAlpha = bgView.getAlpha();
+            pose.bgAlpha = suppressGhost ? 0.0f : bgView.getAlpha();
         }
         View fgView = pose.fgView;
         if (fgView != null) {
-            float rawFgAlpha = fgView.getAlpha();
-            if (current.ba31k != null && current.deformation != null && current.minimized > 0.20) {
-                rawFgAlpha = GenieIconProjection.SharedProjection.computeIconAlpha(
-                        1.0 - current.minimized, current.nativeAlpha, rawFgAlpha);
+            if (suppressGhost) {
+                pose.fgAlpha = 0.0f;
+            } else {
+                float rawFgAlpha = fgView.getAlpha();
+                if (current.ba31k != null && current.deformation != null && current.minimized > 0.20) {
+                    rawFgAlpha = GenieIconProjection.SharedProjection.computeIconAlpha(
+                            1.0 - current.minimized, current.nativeAlpha, rawFgAlpha);
+                }
+                pose.fgAlpha = rawFgAlpha;
             }
-            pose.fgAlpha = rawFgAlpha;
         }
         int actualW = containerView.getWidth();
         int actualH = containerView.getHeight();
@@ -2182,7 +2436,7 @@ public final class OneUiGenieTransitionHooks {
         if (player == null) {
             return true;
         }
-        Object stack = Refl.get(player, "playerStack");
+        Object stack = Refl.getQuiet(player, "playerStack");
         if (stack == null) { Object outer = Refl.get(player, "this$0"); Object cur = (outer != null) ? Refl.get(outer, "currentPlayer") : null; return cur == null || cur == player; }
         Object current = Refl.call(stack, "getCurrent");
         return current == null || current == player;
@@ -3089,7 +3343,7 @@ public final class OneUiGenieTransitionHooks {
             return null;
         }
         int targetMode = getInt(transitionTargets, "getTargetMode", opening ? 0 : 1);
-        Object appearedObj = Refl.call(transitionTargets, "getAppearedApps");
+        Object appearedObj = Refl.callQuiet(transitionTargets, "getAppearedApps");
         List<?> appeared = (appearedObj instanceof List<?> list) ? list : null;
 
         Object appsObj = Refl.call(transitionTargets, "getApps");
@@ -3191,6 +3445,9 @@ public final class OneUiGenieTransitionHooks {
     private static void clearPlayerPoseAndState(Object player) {
         if (player == null) {
             return;
+        }
+        if (isTopPlayerOnStack(player) && !lastTransitionWasOpening) {
+            clearOneUi7BackdropBlur();
         }
         PlayerGenieSession session = SESSIONS.get(player);
         if (session != null) {
@@ -3542,6 +3799,172 @@ public final class OneUiGenieTransitionHooks {
 
     private static View asView(Object obj) {
         return (obj instanceof View v) ? v : null;
+    }
+
+    private static void bindCapturedBlurVm(Object vm, int ctxHash) {
+        if (vm == null) {
+            return;
+        }
+        capturedBlurVmRef = new WeakReference<>(vm);
+        capturedBlurCtxHash = ctxHash;
+        if (capturedBlurSetAlphaMethod == null) {
+            try {
+                Method m = vm.getClass().getDeclaredMethod("q", float.class, int.class);
+                m.setAccessible(true);
+                capturedBlurSetAlphaMethod = m;
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static void ensureCapturedBlurFromRoot(View container) {
+        if (capturedBlurViewRef != null && capturedBlurViewRef.get() != null
+                && capturedBlurVmRef != null && capturedBlurVmRef.get() != null) {
+            return;
+        }
+        View root = (container != null) ? container.getRootView() : null;
+        if (!(root instanceof ViewGroup rootVg) || capturedBlurViewClass == null) {
+            return;
+        }
+        int count = rootVg.getChildCount();
+        for (int i = 0; i < count; i++) {
+            View child = rootVg.getChildAt(i);
+            if (child == null) {
+                continue;
+            }
+            if (capturedBlurViewClass.isInstance(child)) {
+                capturedBlurViewRef = new WeakReference<>(child);
+                Object vm = Refl.callQuiet(child, "getCapturedBlurViewModel");
+                if (vm != null) {
+                    bindCapturedBlurVm(vm, child.getContext().hashCode());
+                }
+                return;
+            }
+            if (child instanceof ViewGroup vg) {
+                int subCount = vg.getChildCount();
+                for (int j = 0; j < subCount; j++) {
+                    View sub = vg.getChildAt(j);
+                    if (sub != null && capturedBlurViewClass.isInstance(sub)) {
+                        capturedBlurViewRef = new WeakReference<>(sub);
+                        Object vm = Refl.callQuiet(sub, "getCapturedBlurViewModel");
+                        if (vm != null) {
+                            bindCapturedBlurVm(vm, sub.getContext().hashCode());
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    private static boolean applyWallpaperBlurAlpha(View container, float wpAlpha) {
+        ensureCapturedBlurFromRoot(container);
+        View blurView = (capturedBlurViewRef != null) ? capturedBlurViewRef.get() : null;
+        Object vm = (capturedBlurVmRef != null) ? capturedBlurVmRef.get() : null;
+        if (!weOwnCapturedBlur) {
+            if (blurView != null && blurView.getAlpha() > 0.05f) {
+                return false;
+            }
+            if (blurView == null && vm != null) {
+                Object curObj = Refl.getQuiet(vm, "r");
+                if (curObj instanceof Number n && n.floatValue() > 0.05f) {
+                    return false;
+                }
+            }
+            weOwnCapturedBlur = true;
+        }
+        if (Math.abs(wpAlpha - lastCapturedBlurAlpha) >= 0.015f || wpAlpha >= 0.99f) {
+            if (vm != null && capturedBlurSetAlphaMethod != null) {
+                try {
+                    capturedBlurSetAlphaMethod.invoke(vm, wpAlpha, capturedBlurCtxHash);
+                } catch (Throwable ignored) {
+                }
+            }
+            if (blurView != null) {
+                blurView.setAlpha(wpAlpha);
+            }
+            lastCapturedBlurAlpha = wpAlpha;
+        }
+        return true;
+    }
+
+    private static void preApplyCloseBlur(Object player) {
+        if (nativeBlurAnimatorPresent || player == null) {
+            return;
+        }
+        lastTransitionWasOpening = false;
+        MAIN_HANDLER.removeCallbacks(FOCUS_CLEAR_WATCHDOG);
+        MAIN_HANDLER.removeCallbacks(CLEAR_BLUR_WATCHDOG);
+        MAIN_HANDLER.postDelayed(CLEAR_BLUR_WATCHDOG, 750L);
+
+        View container = asView(Refl.call(player, "getContainerView"));
+        if (container != null) {
+            applyWallpaperBlurAlpha(container, 1.0f);
+        }
+    }
+
+    private static void updateOneUi7BackdropBlur(
+            Object player, double amount, boolean opening) {
+        if (nativeBlurAnimatorPresent || player == null) {
+            return;
+        }
+        lastTransitionWasOpening = opening;
+        MAIN_HANDLER.removeCallbacks(FOCUS_CLEAR_WATCHDOG);
+        if (amount <= 0.02) {
+            if (!opening) {
+                clearOneUi7BackdropBlur();
+            }
+            return;
+        }
+        View container = asView(Refl.call(player, "getContainerView"));
+        if (container == null) {
+            return;
+        }
+        MAIN_HANDLER.removeCallbacks(CLEAR_BLUR_WATCHDOG);
+        if (!opening) {
+            MAIN_HANDLER.postDelayed(CLEAR_BLUR_WATCHDOG, 750L);
+        }
+        applyWallpaperBlurAlpha(container, (float) clamp(amount, 0.0, 1.0));
+    }
+
+    private static void clearOneUi7BackdropBlur() {
+        MAIN_HANDLER.removeCallbacks(CLEAR_BLUR_WATCHDOG);
+        MAIN_HANDLER.removeCallbacks(FOCUS_CLEAR_WATCHDOG);
+        lastTransitionWasOpening = false;
+        if (weOwnCapturedBlur) {
+            Object vm = (capturedBlurVmRef != null) ? capturedBlurVmRef.get() : null;
+            if (vm != null && capturedBlurSetAlphaMethod != null) {
+                try {
+                    capturedBlurSetAlphaMethod.invoke(vm, 0.0f, capturedBlurCtxHash);
+                } catch (Throwable ignored) {
+                }
+            }
+            View blurView = (capturedBlurViewRef != null) ? capturedBlurViewRef.get() : null;
+            if (blurView != null) {
+                blurView.setAlpha(0.0f);
+            }
+            weOwnCapturedBlur = false;
+            lastCapturedBlurAlpha = -1.0f;
+        }
+    }
+
+    private static boolean isAnyOpenFolderVisible() {
+        synchronized (OPEN_FOLDER_INSTANCES) {
+            for (View v : OPEN_FOLDER_INSTANCES.keySet()) {
+                if (v != null
+                        && v.isAttachedToWindow()
+                        && v.getVisibility() == View.VISIBLE
+                        && v.getAlpha() > 0.05f) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean getBoolQuiet(Object obj, String method, boolean fallback) {
+        Object res = Refl.callQuiet(obj, method);
+        return (res instanceof Boolean b) ? b : fallback;
     }
 
     private static boolean getBool(Object obj, String method, boolean fallback) {

@@ -70,6 +70,8 @@ public final class AppTransitionHooks {
             "com.honeyspace.transition.anim.floating.ValueBaseCalculator";
     private static final String ICON_VALUE_CALCULATOR_CLASS =
             "com.honeyspace.transition.anim.floating.IconValueCalculator";
+    private static final String TRANSITION_PARAMS_CLASS =
+            "com.honeyspace.transition.data.AppTransitionParams$TransitionParams";
 
     private static final String[] OPEN_PARAMS_CLASSES = {
         "com.honeyspace.transition.data.open.HighEndOpenParams",
@@ -128,7 +130,7 @@ public final class AppTransitionHooks {
 
         int count = 0;
         for (String name : OPEN_PARAMS_CLASSES) {
-            Class<?> cls = Refl.findClass(name, classLoader);
+            Class<?> cls = Refl.findClassQuiet(name, classLoader);
             if (cls == null) {
                 continue;
             }
@@ -137,6 +139,12 @@ public final class AppTransitionHooks {
             count += hookGetter(cls, "getTaskWindowAlphaDuration", () -> 60L, noTransparency);
             count += hookGetter(cls, "getIconAlphaLowerBound", () -> 0.06f, noTransparency);
             count += hookGetter(cls, "getIconAlphaUpperBound", () -> 0.15f, noTransparency);
+        }
+        Class<?> transitionParamsCls = Refl.findClass(TRANSITION_PARAMS_CLASS, classLoader);
+        if (transitionParamsCls != null) {
+            count += hookGetter(transitionParamsCls, "getAPP_ENTER_WINDOW_ALPHA_DURATION", () -> 60L, noTransparency);
+            count += hookGetter(transitionParamsCls, "getAPP_OPEN_FG_ALPHA_LOWER_BOUND", () -> 0.06f, noTransparency);
+            count += hookGetter(transitionParamsCls, "getAPP_OPEN_FG_ALPHA_UPPER_BOUND", () -> 0.15f, noTransparency);
         }
         return count;
     }
@@ -147,12 +155,17 @@ public final class AppTransitionHooks {
 
         int count = 0;
         for (String name : CLOSE_PARAMS_CLASSES) {
-            Class<?> cls = Refl.findClass(name, classLoader);
+            Class<?> cls = Refl.findClassQuiet(name, classLoader);
             if (cls == null) {
                 continue;
             }
             count += hookGetter(cls, "getBgOutlineOffset", () -> 0, singlePiece);
             count += hookGetter(cls, "getWindowAlphaDurationMs", () -> 80L, noTransparency);
+        }
+        Class<?> transitionParamsCls = Refl.findClass(TRANSITION_PARAMS_CLASS, classLoader);
+        if (transitionParamsCls != null) {
+            count += hookGetter(transitionParamsCls, "getBG_OUTLINE_OFFSET", () -> 0, singlePiece);
+            count += hookGetter(transitionParamsCls, "getAPP_EXIT_WINDOW_ALPHA_DURATION", () -> 80L, noTransparency);
         }
         return count;
     }
@@ -192,7 +205,10 @@ public final class AppTransitionHooks {
                         if (isNoTransparency()) {
                             Object input = Refl.call(calc, "getInput");
                             boolean forward = input == null || getBool(input, "isForward", true);
-                            Refl.call(calc, "setWindowAlphaDuration", forward ? 60L : 80L);
+                            long winAlphaDur = forward ? 60L : 80L;
+                            if (!Refl.set(calc, "windowAlphaDuration", winAlphaDur)) {
+                                Refl.call(calc, "setWindowAlphaDuration", winAlphaDur);
+                            }
                         }
                     }));
         }
@@ -235,6 +251,9 @@ public final class AppTransitionHooks {
                                 && param.args[1] instanceof Float)
                                 ? (Float) param.args[1]
                                 : getFloat(output, "getProgress", 0.0f);
+                        if (param.args != null && param.args.length > 1 && param.args[1] instanceof Float) {
+                            Refl.call(output, "setProgress", progress);
+                        }
                         enforceSinglePieceAndOpacity(null, input, output, progress, MODE_SPRING_CLOSE);
                     }));
         }
@@ -254,15 +273,27 @@ public final class AppTransitionHooks {
                     onSetupForegroundView(param.thisObject, param.args);
                 }));
 
-        count += Refl.hookAll(playerCls, "setupBackgroundView$lambda$0$1",
-                SafeHook.before("PlayerImpl.setupBackgroundView$lambda$0$1", param -> {
-                    if (param.args == null || param.args.length < 4 || !isCustomFitActive()) {
-                        return;
+        SafeHook bgLambdaHook = SafeHook.before("PlayerImpl.setupBackgroundView$lambda", param -> {
+            if (param.args == null || param.args.length < 4 || !isCustomFitActive()) {
+                return;
+            }
+            if (PLAYER_SESSIONS.get(param.args[3]) != null) {
+                param.setResult(null);
+            }
+        });
+        int bgLambdaHooks = Refl.hookAllQuiet(playerCls, "setupBackgroundView$lambda$0$1", bgLambdaHook);
+        if (bgLambdaHooks == 0) {
+            for (java.lang.reflect.Method m : playerCls.getDeclaredMethods()) {
+                if (m.getName().startsWith("setupBackgroundView$lambda$")) {
+                    Class<?>[] pts = m.getParameterTypes();
+                    if (pts.length == 4 && pts[3] == playerCls) {
+                        de.robv.android.xposed.XposedBridge.hookMethod(m, bgLambdaHook);
+                        bgLambdaHooks++;
                     }
-                    if (PLAYER_SESSIONS.get(param.args[3]) != null) {
-                        param.setResult(null);
-                    }
-                }));
+                }
+            }
+        }
+        count += bgLambdaHooks;
 
         count += Refl.hookAll(playerCls, "setup",
                 SafeHook.before("PlayerImpl.setup.taskGuard", param -> {
@@ -343,10 +374,16 @@ public final class AppTransitionHooks {
                     if (mode == MODE_WIDGET || mode == MODE_MOVING) {
                         return;
                     }
-                    float rawProgress = (param.args != null && param.args.length > 0
-                            && param.args[0] instanceof Float)
-                            ? (Float) param.args[0]
-                            : -1.0f;
+                    if (mode == MODE_SPRING_CLOSE
+                            && (param.args == null || param.args.length == 0)) {
+                        return;
+                    }
+                    float rawProgress;
+                    if (param.args != null && param.args.length > 0 && param.args[0] instanceof Float) {
+                        rawProgress = (Float) param.args[0];
+                    } else {
+                        rawProgress = getFloat(output, "getProgress", 0.0f);
+                    }
                     // Respect explicit cancellation/reset (e.g. SpringAnim cancel passes -1f with alpha 0).
                     if (rawProgress < 0.0f) {
                         return;

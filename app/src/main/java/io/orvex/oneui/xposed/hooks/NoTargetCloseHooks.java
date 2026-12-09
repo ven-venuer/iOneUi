@@ -82,14 +82,16 @@ public final class NoTargetCloseHooks {
     private static int installRectHook(ClassLoader classLoader) {
         return Refl.hookAll(classLoader, UTILS_KT_CLASS, "getNoTargetEndRect",
                 SafeHook.after("UtilsKt.getNoTargetEndRect", param -> {
-                    if (!isActive() || param.args == null || param.args.length < 4) {
+                    if (!isActive() || param.args == null || param.args.length < 2) {
                         return;
                     }
                     if (!(param.args[0] instanceof Rect deviceRect)) {
                         return;
                     }
-                    boolean isInternalDex = Boolean.TRUE.equals(param.args[2]);
-                    boolean startFromExtraDisplay = Boolean.TRUE.equals(param.args[3]);
+                    boolean isInternalDex = (param.args.length >= 4)
+                            && Boolean.TRUE.equals(param.args[2]);
+                    boolean startFromExtraDisplay =
+                            (param.args.length >= 4) && Boolean.TRUE.equals(param.args[3]);
                     if (isInternalDex
                             || startFromExtraDisplay
                             || deviceRect.width() <= 0
@@ -128,6 +130,9 @@ public final class NoTargetCloseHooks {
                     Object input = Refl.call(param.thisObject, "getInput");
                     if (isEligibleNoTarget(input)) {
                         IN_NO_TARGET_WINDOW_ALPHA.set(Boolean.TRUE);
+                        Refl.set(param.thisObject, "windowAlphaDuration", (long) getDurationMs());
+                        Refl.set(param.thisObject, "windowAlphaInterpolator",
+                                new SmoothFadePathInterpolator(getFadeStart(), getFadeEnd()));
                     }
                 }));
 
@@ -136,7 +141,7 @@ public final class NoTargetCloseHooks {
                         param -> IN_NO_TARGET_WINDOW_ALPHA.remove()));
 
         for (String clsName : CLOSE_PARAMS_CLASSES) {
-            Class<?> cls = Refl.findClass(clsName, classLoader);
+            Class<?> cls = Refl.findClassQuiet(clsName, classLoader);
             if (cls == null) {
                 continue;
             }
@@ -203,6 +208,9 @@ public final class NoTargetCloseHooks {
                             && param.args[1] instanceof Float)
                             ? (Float) param.args[1]
                             : getFloat(output, "getProgress", 0f);
+                    if (param.args != null && param.args.length > 1 && param.args[1] instanceof Float) {
+                        Refl.call(output, "setProgress", progress);
+                    }
                     float p = clamp(progress, 0f, 1f);
                     // Compensate spring deceleration (fast early move) to match time-based fade curve.
                     float fadeProgress = (float) Math.pow(p, 2.6);
@@ -227,10 +235,12 @@ public final class NoTargetCloseHooks {
                     if (!isEligibleNoTarget(input) || output == null) {
                         return;
                     }
-                    float rawProgress = (param.args != null && param.args.length > 0
-                            && param.args[0] instanceof Float)
-                            ? (Float) param.args[0]
-                            : -1f;
+                    float rawProgress;
+                    if (param.args != null && param.args.length > 0 && param.args[0] instanceof Float) {
+                        rawProgress = (Float) param.args[0];
+                    } else {
+                        rawProgress = getFloat(output, "getProgress", 0f);
+                    }
                     // Respect explicit cancellation/reset (apply$default passes -1f with alpha 0).
                     if (rawProgress < 0f) {
                         return;
@@ -238,7 +248,7 @@ public final class NoTargetCloseHooks {
                     Refl.call(output, "setFgAlpha", 0f);
                     Refl.call(output, "setBgAlpha", 0f);
                     applyScaledCornerRadius(
-                            Refl.get(param.thisObject, "context"),
+                            resolveContext(param.thisObject),
                             input,
                             output,
                             clamp(rawProgress, 0f, 1f));
@@ -364,7 +374,7 @@ public final class NoTargetCloseHooks {
                 && getBool(input, "getNeedTopWindowOnly", false)
                 && !getBool(input, "isTranslucent", false)
                 && !getBool(input, "isMultiTargets", false)
-                && !getBool(input, "getStartFromExtraDisplay", false);
+                && !Boolean.TRUE.equals(Refl.callQuiet(input, "getStartFromExtraDisplay"));
     }
 
     private static float getEndScaleFraction() {
@@ -407,6 +417,18 @@ public final class NoTargetCloseHooks {
                         ModulePrefs.KEY_NO_TARGET_DURATION_MS,
                         ModulePrefs.DEF_NO_TARGET_DURATION_MS),
                 150, 900);
+    }
+
+    private static Object resolveContext(Object target) {
+        if (target == null) {
+            return null;
+        }
+        Object ctx = Refl.getQuiet(target, "context");
+        if (ctx != null) {
+            return ctx;
+        }
+        Object outer = Refl.get(target, "this$0");
+        return outer != null ? Refl.get(outer, "context") : null;
     }
 
     private static boolean getBool(Object obj, String getter, boolean fallback) {

@@ -51,6 +51,8 @@ public final class HomeWallpaperTransitionHooks {
             "com.honeyspace.sdk.transition.ContentsAnimation$TuningData";
     private static final String WALLPAPER_ANIMATOR_CLASS =
             "com.honeyspace.transition.anim.WallpaperAnimator";
+    private static final String TRANSITION_PARAMS_CLASS =
+            "com.honeyspace.transition.data.AppTransitionParams$TransitionParams";
 
     private static final String[] OPEN_PARAMS_CLASSES = {
         "com.honeyspace.transition.data.open.HighEndOpenParams",
@@ -80,6 +82,8 @@ public final class HomeWallpaperTransitionHooks {
     private static Field fieldWallpaperIsOpen;
     private static Field fieldWallpaperMaxScale;
     private static Field fieldWallpaperTunedCloseDuration;
+    private static Field fieldWallpaperOpenDuration;
+    private static Field fieldWallpaperCloseDuration;
 
     private static volatile long cachedVersion = Long.MIN_VALUE;
     private static volatile Config cachedConfig;
@@ -156,15 +160,15 @@ public final class HomeWallpaperTransitionHooks {
 
     public static void install(ClassLoader classLoader) {
         Class<?> contentsClass = Refl.findClass(CONTENTS_ANIMATOR_CLASS, classLoader);
-        Class<?> tuningClass = Refl.findClass(TUNING_DATA_CLASS, classLoader);
+        Class<?> tuningClass = Refl.findClassQuiet(TUNING_DATA_CLASS, classLoader);
         Class<?> wallpaperClass = Refl.findClass(WALLPAPER_ANIMATOR_CLASS, classLoader);
 
         resolveHandles(tuningClass, wallpaperClass);
 
-        if (true) return; int count = 0;
+        int count = 0;
 
         // 1. ContentsAnimator: supply TuningData on both open & close (all nav modes)
-        count += Refl.hookAll(
+        count += Refl.hookAllQuiet(
                 contentsClass,
                 "getTuningData",
                 SafeHook.before("ContentsAnimator.getTuningData", param -> {
@@ -186,7 +190,6 @@ public final class HomeWallpaperTransitionHooks {
                     }
                 }));
 
-        count += Refl.hookAll(contentsClass, "cancelAndGetLastValue", SafeHook.after("ContentsAnimator.cancelAndGetLastValue", param -> { if (ModulePrefs.isModuleEnabled()) { param.setResult(0.0f); } }));
         // 2. ContentsAnimator.create: synchronize duration & spring interpolator on returned ValueAnimator
         count += Refl.hookAll(
                 contentsClass,
@@ -205,6 +208,12 @@ public final class HomeWallpaperTransitionHooks {
                         boolean dirEnabled =
                                 cfg.iconsEnabled && (opening ? cfg.iconsOpen : cfg.iconsClose);
                         if (!dirEnabled) {
+                            if (tuningDataCtor == null) {
+                                ValueAnimator dummy = ValueAnimator.ofFloat(0.0f, 1.0f);
+                                dummy.setDuration(1L);
+                                param.setResult(dummy);
+                                return;
+                            }
                             param.args[2] = 1L;
                             return;
                         }
@@ -256,10 +265,9 @@ public final class HomeWallpaperTransitionHooks {
                 new SafeHook("WallpaperAnimator.closeStart") {
                     @Override
                     protected void before(XC_MethodHook.MethodHookParam param) {
-                        boolean startFromLock =
-                                param.args != null
-                                        && param.args.length > 5
-                                        && Boolean.TRUE.equals(param.args[5]);
+                        boolean startFromLock = param.args != null
+                                && param.args.length > 5
+                                && Boolean.TRUE.equals(param.args[5]);
                         IN_LOCK_WALLPAPER.set(startFromLock);
                     }
 
@@ -303,6 +311,11 @@ public final class HomeWallpaperTransitionHooks {
                             isOpen ? cfg.wallpaperOpenInterp : cfg.wallpaperCloseInterp;
                     // Ensure WallpaperAnimator.startWallpaperAnimation's tunedCloseDuration == 0 guard never aborts.
                     setLongField(param.thisObject, fieldWallpaperTunedCloseDuration, targetDuration);
+                    if (isOpen) {
+                        setLongField(param.thisObject, fieldWallpaperOpenDuration, targetDuration);
+                    } else {
+                        setLongField(param.thisObject, fieldWallpaperCloseDuration, targetDuration);
+                    }
                     param.args[0] = targetDuration;
                     if (targetInterp != null) {
                         param.args[1] = targetInterp;
@@ -310,7 +323,7 @@ public final class HomeWallpaperTransitionHooks {
                 }));
 
         // 5. WallpaperAnimator.getOpenDuration: never return 0 when wallpaper sync is enabled
-        count += Refl.hookAll(
+        count += Refl.hookAllQuiet(
                 wallpaperClass,
                 "getOpenDuration",
                 SafeHook.after("WallpaperAnimator.getOpenDuration", param -> {
@@ -329,8 +342,8 @@ public final class HomeWallpaperTransitionHooks {
 
         // 6. Ensure OpenTransitionParams wallpaper scale enabled matches user setting
         for (String clsName : OPEN_PARAMS_CLASSES) {
-            Class<?> cls = Refl.findClass(clsName, classLoader);
-            count += Refl.hookAll(
+            Class<?> cls = Refl.findClassQuiet(clsName, classLoader);
+            count += Refl.hookAllQuiet(
                     cls,
                     "getWallpaperScaleEnabled",
                     SafeHook.after(clsName + ".getWallpaperScaleEnabled", param -> {
@@ -348,8 +361,8 @@ public final class HomeWallpaperTransitionHooks {
         // 7. Ensure CloseTransitionParams enables wallpaper scale on mid/low-end tiers when user turns it on
         //    (Never force false here so lock-screen unlock wallpaper animation is preserved.)
         for (String clsName : CLOSE_PARAMS_CLASSES) {
-            Class<?> cls = Refl.findClass(clsName, classLoader);
-            count += Refl.hookAll(
+            Class<?> cls = Refl.findClassQuiet(clsName, classLoader);
+            count += Refl.hookAllQuiet(
                     cls,
                     "getWallpaperScaleEnabled",
                     SafeHook.after(clsName + ".getWallpaperScaleEnabled", param -> {
@@ -362,6 +375,72 @@ public final class HomeWallpaperTransitionHooks {
                         }
                         if (cfg.wallpaperEnabled && cfg.wallpaperClose) {
                             param.setResult(Boolean.TRUE);
+                        }
+                    }));
+        }
+
+        // 8. One UI 7 AppTransitionParams$TransitionParams hooks
+        Class<?> transitionParamsClass = Refl.findClass(TRANSITION_PARAMS_CLASS, classLoader);
+        if (transitionParamsClass != null) {
+            count += Refl.hookAll(
+                    transitionParamsClass,
+                    "getWallpaperScaleAnimEnabled",
+                    SafeHook.after("TransitionParams.getWallpaperScaleAnimEnabled", param -> {
+                        if (!ModulePrefs.isModuleEnabled()) {
+                            return;
+                        }
+                        Config cfg = loadConfig();
+                        if (!cfg.syncEnabled) {
+                            return;
+                        }
+                        param.setResult(cfg.wallpaperEnabled && (cfg.wallpaperOpen || cfg.wallpaperClose));
+                    }));
+            count += Refl.hookAll(
+                    transitionParamsClass,
+                    "getWALLPAPER_OPEN_DURATION_MS",
+                    SafeHook.after("TransitionParams.getWALLPAPER_OPEN_DURATION_MS", param -> {
+                        if (!ModulePrefs.isModuleEnabled()) {
+                            return;
+                        }
+                        Config cfg = loadConfig();
+                        if (cfg.syncEnabled && cfg.wallpaperEnabled && cfg.wallpaperOpen) {
+                            param.setResult(Math.max(1L, cfg.wallpaperOpenDurationMs));
+                        }
+                    }));
+            count += Refl.hookAll(
+                    transitionParamsClass,
+                    "getWALLPAPER_CLOSE_DURATION_MS",
+                    SafeHook.after("TransitionParams.getWALLPAPER_CLOSE_DURATION_MS", param -> {
+                        if (!ModulePrefs.isModuleEnabled()) {
+                            return;
+                        }
+                        Config cfg = loadConfig();
+                        if (cfg.syncEnabled && cfg.wallpaperEnabled && cfg.wallpaperClose) {
+                            param.setResult(Math.max(1L, cfg.wallpaperCloseDurationMs));
+                        }
+                    }));
+            count += Refl.hookAll(
+                    transitionParamsClass,
+                    "getCONTENT_OPEN_DURATION_MS",
+                    SafeHook.after("TransitionParams.getCONTENT_OPEN_DURATION_MS", param -> {
+                        if (!ModulePrefs.isModuleEnabled()) {
+                            return;
+                        }
+                        Config cfg = loadConfig();
+                        if (cfg.syncEnabled && cfg.iconsEnabled && cfg.iconsOpen) {
+                            param.setResult(Math.max(1L, cfg.iconsOpenDurationMs));
+                        }
+                    }));
+            count += Refl.hookAll(
+                    transitionParamsClass,
+                    "getCONTENT_CLOSE_DURATION_MS",
+                    SafeHook.after("TransitionParams.getCONTENT_CLOSE_DURATION_MS", param -> {
+                        if (!ModulePrefs.isModuleEnabled()) {
+                            return;
+                        }
+                        Config cfg = loadConfig();
+                        if (cfg.syncEnabled && cfg.iconsEnabled && cfg.iconsClose) {
+                            param.setResult(Math.max(1L, cfg.iconsCloseDurationMs));
                         }
                     }));
         }
@@ -390,6 +469,8 @@ public final class HomeWallpaperTransitionHooks {
             fieldWallpaperIsOpen = findField(wallpaperClass, "isOpen");
             fieldWallpaperMaxScale = findField(wallpaperClass, "maxScale");
             fieldWallpaperTunedCloseDuration = findField(wallpaperClass, "tunedCloseDuration");
+            fieldWallpaperOpenDuration = findField(wallpaperClass, "wallpaperOpenDuration");
+            fieldWallpaperCloseDuration = findField(wallpaperClass, "wallpaperCloseDuration");
         }
     }
 
@@ -574,8 +655,8 @@ public final class HomeWallpaperTransitionHooks {
                                 ModulePrefs.DEF_BA31K_INITIAL_VELOCITY),
                         0,
                         200) / 100.0;
-                double response = (opening ? 0.240 : 0.336) / Math.sqrt(stiffness) / speed;
-                return CpiSpringInterpolator.forBa31k(response, damping, initialVelocity);
+                double response = (opening ? 0.340 : 0.360) / Math.sqrt(stiffness) / speed;
+                return CpiSpringInterpolator.forCpiGenie(response);
             }
         }
 
@@ -592,11 +673,13 @@ public final class HomeWallpaperTransitionHooks {
                                     : ModulePrefs.DEF_GENIE_CLOSE_SPEED),
                     50,
                     160) * 0.01;
-            double response = (opening ? 0.240 : 0.336) / dirSpeed;
+            double response = opening
+                    ? ((0.240 / dirSpeed) * (0.340 / 0.240))
+                    : ((0.336 / dirSpeed) * (0.360 / 0.336));
             return CpiSpringInterpolator.forCpiGenie(response);
         }
 
-        return CpiSpringInterpolator.forCpiGenie(opening ? 0.240 : 0.336);
+        return CpiSpringInterpolator.forCpiGenie(opening ? 0.340 : 0.360);
     }
 
     private static Interpolator resolveManualCurve(int mode) {

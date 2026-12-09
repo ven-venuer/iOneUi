@@ -89,9 +89,13 @@ public final class SystemUiHooks {
             return;
         }
 
-        int hooks = Refl.hookAll(cls, "playAppUnlockAnimation", new SafeHook("playAppUnlockAnimation") {
+        SafeHook unlockHook = new SafeHook("playAppUnlockAnimation") {
             @Override
             protected void before(XC_MethodHook.MethodHookParam param) {
+                Object ctrl = resolveController(param);
+                if (ctrl == null || Boolean.TRUE.equals(Refl.getQuiet(ctrl, "isLauncherActivity"))) {
+                    return;
+                }
                 endStockAnimators();
                 playingCount++;
                 ensureServices();
@@ -101,15 +105,35 @@ public final class SystemUiHooks {
 
             @Override
             protected void after(XC_MethodHook.MethodHookParam param) {
+                Object ctrl = resolveController(param);
+                if (ctrl == null || Boolean.TRUE.equals(Refl.getQuiet(ctrl, "isLauncherActivity"))) {
+                    return;
+                }
                 if (playingCount > 0) {
                     playingCount--;
                 }
-                if (!ModulePrefs.isModuleEnabled() || !enabled || param.thisObject == null) {
+                if (!ModulePrefs.isModuleEnabled() || !enabled) {
                     return;
                 }
-                startAppUnlockZoom(param.thisObject);
+                startAppUnlockZoom(ctrl);
             }
-        });
+        };
+        int hooks = Refl.hookAllQuiet(cls, "playAppUnlockAnimation", unlockHook);
+        if (hooks == 0) {
+            hooks += Refl.hookAll(cls, "access$playUnlockAnimation", unlockHook);
+        }
+        hooks += Refl.hookAllQuiet(
+                cls,
+                "getUnlockAnimationDuration",
+                SafeHook.after("getUnlockAnimationDuration", param -> {
+                    if (!ModulePrefs.isModuleEnabled() || !enabled || param.thisObject == null) {
+                        return;
+                    }
+                    if (Boolean.TRUE.equals(Refl.getQuiet(param.thisObject, "isLauncherActivity"))) {
+                        return;
+                    }
+                    param.setResult(Long.valueOf(durationMs + (wakingUp ? 1000L : 0L)));
+                }));
 
         hooks += Refl.hookAll(
                 cls,
@@ -394,12 +418,22 @@ public final class SystemUiHooks {
         return x >= 0.998d ? 1.0f : (float) x;
     }
 
+    private static Object resolveController(XC_MethodHook.MethodHookParam param) {
+        if (param.thisObject != null) {
+            return param.thisObject;
+        }
+        return (param.args != null && param.args.length > 0) ? param.args[0] : null;
+    }
+
     private static void measureLeashBounds(Object controller) {
         Object width = Refl.get(controller, "curLeashWidth");
         if (width instanceof Float && (Float) width > 0.0f) {
             return;
         }
-        Object surfaces = Refl.get(controller, "surfacesBehind");
+        Object surfaces = Refl.getQuiet(controller, "surfaceBehindRemoteAnimationTargets");
+        if (surfaces == null) {
+            surfaces = Refl.getQuiet(controller, "surfacesBehind");
+        }
         if (!(surfaces instanceof Object[]) || ((Object[]) surfaces).length == 0) {
             return;
         }

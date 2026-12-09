@@ -23,7 +23,7 @@
  */
 package io.orvex.oneui.xposed.genie;
 
-import android.view.animation.Interpolator;
+import android.view.animation.PathInterpolator;
 
 /**
  * Exact analytical spring {@link Interpolator} matching CherryPick Icons 0.3.20-dev's
@@ -31,7 +31,7 @@ import android.view.animation.Interpolator;
  * row-spring timeline so One UI 9's {@code ValueBaseCalculator} advances window bounds on
  * the exact same physical curve as ColorOS.
  */
-public final class CpiSpringInterpolator implements Interpolator {
+public final class CpiSpringInterpolator extends PathInterpolator {
     private static final double SETTLE_OMEGA_T = 9.23;
 
     private final double response;
@@ -42,6 +42,7 @@ public final class CpiSpringInterpolator implements Interpolator {
 
     private CpiSpringInterpolator(
             double response, double damping, double initialVelocity, double durationSec) {
+        super(0.0f, 0.0f, 1.0f, 1.0f);
         this.response = Math.max(0.05, response);
         this.damping = Math.max(0.25, damping);
         this.initialVelocity = initialVelocity;

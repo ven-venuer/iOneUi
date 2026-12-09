@@ -91,14 +91,25 @@ public final class AnimationInterruptionHooks {
         mainHandler = new Handler(Looper.getMainLooper());
 
         int count = 0;
-        count += Refl.hookAll(
+        int startHooks = Refl.hookAllQuiet(
                 runnerClass,
-                "onAnimationStart$lambda$4",
+                "onAnimationStart$lambda$5",
                 SafeHook.before("ShellAnimationRunner.start", AnimationInterruptionHooks::beforeAnimationStart));
-        count += Refl.hookAll(
+        startHooks += Refl.hookAllQuiet(
                 runnerClass,
-                "onAnimationStart$lambda$4",
+                "onAnimationStart$lambda$5",
                 SafeHook.after("ShellAnimationRunner.start.end", AnimationInterruptionHooks::afterAnimationStart));
+        if (startHooks == 0) {
+            startHooks += Refl.hookAll(
+                    runnerClass,
+                    "onAnimationStart$lambda$4",
+                    SafeHook.before("ShellAnimationRunner.start", AnimationInterruptionHooks::beforeAnimationStart));
+            startHooks += Refl.hookAll(
+                    runnerClass,
+                    "onAnimationStart$lambda$4",
+                    SafeHook.after("ShellAnimationRunner.start.end", AnimationInterruptionHooks::afterAnimationStart));
+        }
+        count += startHooks;
         count += Refl.hookAll(
                 runnerClass,
                 "finishExistingAnimation",
@@ -123,18 +134,36 @@ public final class AnimationInterruptionHooks {
                         LAST_CANCELLED_RESULT.remove(param.thisObject);
                     }
                 }));
-        count += Refl.hookAll(
+        int mergeHooks = Refl.hookAllQuiet(
                 runnerClass,
-                "setMergeFilter$lambda$0",
+                "setMergeFilter$lambda$6",
                 SafeHook.after("ShellAnimationRunner.mergeFilter", AnimationInterruptionHooks::afterMergeFilter));
-        count += Refl.hookAll(
+        if (mergeHooks == 0) {
+            mergeHooks += Refl.hookAll(
+                    runnerClass,
+                    "setMergeFilter$lambda$0",
+                    SafeHook.after("ShellAnimationRunner.mergeFilter", AnimationInterruptionHooks::afterMergeFilter));
+        }
+        count += mergeHooks;
+        int fastFinishHooks = Refl.hookAllQuiet(
                 managerClass,
                 "fastFinishAndWaitForFinishCallback",
                 SafeHook.before("ShellTransitionManager.fastFinish", AnimationInterruptionHooks::beforeFastFinish));
-        count += Refl.hookAll(
+        fastFinishHooks += Refl.hookAllQuiet(
                 managerClass,
                 "fastFinishAndWaitForFinishCallback",
                 SafeHook.after("ShellTransitionManager.fastFinish.end", AnimationInterruptionHooks::afterFastFinish));
+        if (fastFinishHooks == 0) {
+            fastFinishHooks += Refl.hookAll(
+                    managerClass,
+                    "finishRunningTransition",
+                    SafeHook.before("ShellTransitionManager.finishRunning", AnimationInterruptionHooks::beforeFastFinish));
+            fastFinishHooks += Refl.hookAll(
+                    managerClass,
+                    "finishRunningTransition",
+                    SafeHook.after("ShellTransitionManager.finishRunning.end", AnimationInterruptionHooks::afterFastFinish));
+        }
+        count += fastFinishHooks;
         count += Refl.hookAll(
                 managerClass,
                 "finishGestureTransition",
@@ -283,7 +312,9 @@ public final class AnimationInterruptionHooks {
         if (!Boolean.FALSE.equals(param.getResult()) || !ModulePrefs.isAnimRetargetEnabled()) {
             return;
         }
-        Object runner = firstArg(param);
+        Object runner = (param.args != null && param.args.length > 1 && param.args[0] instanceof Boolean)
+                ? param.args[1]
+                : firstArg(param);
         Object info = param.args != null && param.args.length > 2 ? param.args[2] : null;
         if (runner == null || info == null) {
             return;
@@ -326,15 +357,33 @@ public final class AnimationInterruptionHooks {
         if (delegate == null) {
             return -1.0f;
         }
-        Object player = Refl.call(delegate, "getCurrentRunningPlayer");
+        Object player = Refl.callQuiet(delegate, "getCurrentRunningPlayer");
+        if (player == null) {
+            player = Refl.getQuiet(delegate, "appPlayer");
+        }
+        if (player == null) {
+            Object animator = Refl.callQuiet(delegate, "getFloatingAnimator");
+            if (animator != null) {
+                player = Refl.callQuiet(animator, "getCurrentPlayer");
+            }
+        }
         if (player == null) {
             return -1.0f;
         }
-        if (!Boolean.TRUE.equals(Refl.call(player, "isForward"))) {
+        Object forwardObj = Refl.callQuiet(player, "isForward");
+        if (forwardObj == null) {
+            forwardObj = Refl.getQuiet(player, "isForward");
+        }
+        if (!Boolean.TRUE.equals(forwardObj)) {
             return -1.0f;
         }
-        Object flow = Refl.call(player, "getProgressFlow");
+        Object flow = Refl.callQuiet(player, "getProgressFlow");
         if (flow == null) {
+            Object output = Refl.getQuiet(player, "outputData");
+            if (output != null) {
+                Object progress = Refl.callQuiet(output, "getProgress");
+                return progress instanceof Float ? ((Float) progress).floatValue() : -1.0f;
+            }
             return -1.0f;
         }
         Object state = Refl.call(flow, "getValue");
@@ -447,11 +496,21 @@ public final class AnimationInterruptionHooks {
         if (transitionRunningFlow != null || managerClass == null) {
             return transitionRunningFlow;
         }
-        Field field = Refl.field(managerClass, "transitionRunning");
-        if (field != null) {
+        if (transitionRunningFlow == null) {
             try {
-                transitionRunningFlow = field.get(null);
+                Method method = managerClass.getDeclaredMethod("access$getTransitionRunning$cp");
+                method.setAccessible(true);
+                transitionRunningFlow = method.invoke(null);
             } catch (Throwable ignored) {
+            }
+        }
+        if (transitionRunningFlow == null) {
+            Field field = Refl.field(managerClass, "transitionRunning");
+            if (field != null) {
+                try {
+                    transitionRunningFlow = field.get(null);
+                } catch (Throwable ignored) {
+                }
             }
         }
         if (transitionRunningFlow == null) {

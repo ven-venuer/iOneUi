@@ -61,6 +61,15 @@ public final class Refl {
         }
     }
 
+    /** Finds a class without logging if absent (for optional/version-specific classes). */
+    public static Class<?> findClassQuiet(String className, ClassLoader classLoader) {
+        try {
+            return Class.forName(className, false, classLoader);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
     /** Hooks all overloads of {@code methodName} on {@code cls}; returns empty set if missing. */
     public static Set<XC_MethodHook.Unhook> hookAllMethods(
             Class<?> cls, String methodName, SafeHook callback) {
@@ -97,6 +106,28 @@ public final class Refl {
             ClassLoader classLoader, String className, String methodName, XC_MethodHook callback) {
         Class<?> cls = findClass(className, classLoader);
         return hookAll(cls, methodName, callback);
+    }
+
+    /** Quietly hooks all declared non-abstract methods named {@code methodName} on {@code cls}. */
+    public static int hookAllQuiet(Class<?> cls, String methodName, XC_MethodHook callback) {
+        if (cls == null) {
+            return 0;
+        }
+        int count = 0;
+        for (Method m : cls.getDeclaredMethods()) {
+            if (m.getName().equals(methodName) && !Modifier.isAbstract(m.getModifiers())) {
+                XposedBridge.hookMethod(m, callback);
+                count++;
+            }
+        }
+        return count;
+    }
+
+    /** Quietly hooks all declared non-abstract methods named {@code methodName} on {@code className}. */
+    public static int hookAllQuiet(
+            ClassLoader classLoader, String className, String methodName, XC_MethodHook callback) {
+        Class<?> cls = findClassQuiet(className, classLoader);
+        return hookAllQuiet(cls, methodName, callback);
     }
 
     /** Hooks all constructors of {@code className}. */
@@ -177,6 +208,41 @@ public final class Refl {
         }
     }
 
+    /** Reads field {@code name} without logging if absent. */
+    public static Object getQuiet(Object obj, String name) {
+        if (obj == null || name == null) {
+            return null;
+        }
+        Class<?> cls = obj.getClass();
+        ConcurrentHashMap<String, Object> classFields = FIELDS.get(cls);
+        if (classFields != null) {
+            Object cached = classFields.get(name);
+            if (cached != null) {
+                if (cached == NOT_FOUND) {
+                    return null;
+                }
+                try {
+                    return ((Field) cached).get(obj);
+                } catch (Throwable ignored) {
+                    return null;
+                }
+            }
+        }
+        for (Class<?> cur = cls; cur != null; cur = cur.getSuperclass()) {
+            try {
+                Field f = cur.getDeclaredField(name);
+                f.setAccessible(true);
+                FIELDS.computeIfAbsent(cls, k -> new ConcurrentHashMap<>()).put(name, f);
+                return f.get(obj);
+            } catch (NoSuchFieldException ignored) {
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+        FIELDS.computeIfAbsent(cls, k -> new ConcurrentHashMap<>()).put(name, NOT_FOUND);
+        return null;
+    }
+
     public static boolean set(Object obj, String name, Object value) {
         if (obj == null) {
             return false;
@@ -244,6 +310,46 @@ public final class Refl {
             XLog.e("call failed: " + name, t);
             return null;
         }
+    }
+
+    /** Invokes 0-argument method {@code name} without logging if absent. */
+    public static Object callQuiet(Object obj, String name) {
+        if (obj == null || name == null) {
+            return null;
+        }
+        Class<?> cls = obj.getClass();
+        ConcurrentHashMap<String, Object> classMethods = METHODS_0.get(cls);
+        if (classMethods != null) {
+            Object cached = classMethods.get(name);
+            if (cached != null) {
+                if (cached == NOT_FOUND) {
+                    return null;
+                }
+                try {
+                    return ((Method) cached).invoke(obj, EMPTY_ARGS);
+                } catch (Throwable t) {
+                    XLog.e("callQuiet failed: " + name, t);
+                    return null;
+                }
+            }
+        }
+        for (Class<?> cur = cls; cur != null; cur = cur.getSuperclass()) {
+            for (Method candidate : cur.getDeclaredMethods()) {
+                if (candidate.getName().equals(name)
+                        && candidate.getParameterTypes().length == 0) {
+                    candidate.setAccessible(true);
+                    METHODS_0.computeIfAbsent(cls, k -> new ConcurrentHashMap<>()).put(name, candidate);
+                    try {
+                        return candidate.invoke(obj, EMPTY_ARGS);
+                    } catch (Throwable t) {
+                        XLog.e("callQuiet failed: " + name, t);
+                        return null;
+                    }
+                }
+            }
+        }
+        METHODS_0.computeIfAbsent(cls, k -> new ConcurrentHashMap<>()).put(name, NOT_FOUND);
+        return null;
     }
 
     public static Object call(Object obj, String name, Object... args) {
