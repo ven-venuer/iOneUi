@@ -2,10 +2,10 @@
 
 <img src="docs/assets/orvex-studio.jpg" width="128" alt="Orvex Studio" style="border-radius:28px" />
 
-# iOneUi
+# iOneUi 7
 
-**Fluid, physics-based motion for One UI.**
-A refined LSPosed module that brings Genie-style app transitions, spring dynamics, and depth-aware wallpaper motion to Samsung One UI Home.
+**Fluid, physics-based motion for One UI 7.**
+iOneUi ported to Samsung One UI 7: a refined LSPosed module that brings Genie-style app transitions, spring dynamics, and depth-aware wallpaper motion to One UI Home.
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=for-the-badge)](LICENSE)
 [![Platform](https://img.shields.io/badge/Android-15%2B-3DDC84?style=for-the-badge&logo=android&logoColor=white)](#-requirements)
@@ -94,11 +94,11 @@ Everything is tunable from a clean, modern settings app, with no restart require
 
 ## 📲 Installation
 
-1. Install the iOneUi APK.
+1. Install the iOneUi 7 APK.
 2. Open **LSPosed → Modules** and enable **iOneUi**.
 3. Select **One UI Home** and **System UI** in the module scope.
 4. Reboot, or restart the scoped apps.
-5. Open iOneUi. The status card should read **Module active**.
+5. Open iOneUi 7. The status card should read **Module active**.
 
 > [!TIP]
 > If the status shows **Module inactive**, confirm the scope is set correctly and the module is enabled in LSPosed.
@@ -112,7 +112,7 @@ Everything is tunable from a clean, modern settings app, with no restart require
 ```bash
 # Clone
 git clone <your-repository-url>
-cd iOneUi
+cd iOneUi-OneUI7
 
 # Debug build
 ./gradlew assembleDebug

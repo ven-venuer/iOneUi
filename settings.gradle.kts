@@ -14,6 +14,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "iOneUi"
+rootProject.name = "iOneUi-OneUI7"
 
 include(":app")
